@@ -1,5 +1,5 @@
 #!/bin/bash
-# 钉钉 CRM 监听器更新（2026-12-04，12-07 补充）
+# 钉钉 CRM 监听器更新（2026-12-04，12-07、12-08 补充）
 # 用法：先停掉监听器，再在终端运行
 #   bash 安装更新.sh                       # 默认目录 ~/Downloads/DingTalk-CRM-Mac
 #   bash 安装更新.sh /其他/目录/DingTalk-CRM-Mac

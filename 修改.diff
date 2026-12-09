@@ -1,5 +1,5 @@
---- 原版/listener.py	2026-12-04 13:47:01
-+++ 修改后/listener.py	2026-12-04 15:13:17
+--- 原版/listener.py	2026-12-08 21:53:55
++++ 修改后/listener.py	2026-12-08 21:54:23
 @@ -1,6 +1,7 @@
  #!/usr/bin/env python3
  """Relay authorized DingTalk direct messages to the Bundor CRM skill."""
@@ -391,8 +391,8 @@
          if error:
              print(f"CRM job {job_id[:12]} receipt not sent: {error}", flush=True)
          else:
---- 原版/SKILL.md	2026-12-04 13:47:01
-+++ 修改后/SKILL.md	2026-12-07 18:23:05
+--- 原版/SKILL.md	2026-12-08 21:53:55
++++ 修改后/SKILL.md	2026-12-08 21:54:23
 @@ -13,14 +13,56 @@
  
  For a test run, stop before the final **确定** that would assign the salesperson. If the test lead is saved, select the intended salesperson and leave the assignment dialog open. If the user specifies an earlier stopping point, stop there. Report the selected salesperson as pending confirmation.
@@ -460,11 +460,13 @@
  | 线索来源 | The actual originating channel, using the matching CRM option. For example, a verified 1688 conversation from the 般德 account maps to `阿里巴巴（般德）`. Use `/` or leave blank according to the form if the original source is unknown. |
  | 付费类型 | `付费`. |
  | 兴趣产品 | Product categories supported by the customer's messages or list; use `其他类` if none can be identified. |
-@@ -48,14 +90,24 @@
+@@ -48,14 +90,26 @@
  
  When a CRM form operation or its options remain in a loading state, wait at least 3 seconds before judging that it failed or using a fallback. Re-observe the UI after waiting and continue if it has loaded.
  
 -1. First inspect the available browser tabs for an existing `admin.bundor.cn` CRM tab and reuse it by default, preserving any in-progress work. Open `https://admin.bundor.cn` in a new tab only if no suitable existing tab is available. Check the existing session and use the normal login flow only if needed, then open **销售线索 → 添加**. Use the live form labels and options rather than assuming the layout is unchanged. Treat every prefilled value as unverified state from a prior form: inspect and explicitly replace or clear fields such as 兴趣产品、线索来源、线索等级 and 付费类型 for the current customer.
++The add form matches the typed 名称 against existing leads only once the name has at least the **名称最小查看长度** set under 销售线索 → 添加 → 设置. On 2026-12-08 it was raised from 1 to 4 because short names caused false matches, so `/` and names shorter than 4 characters (such as `王先生`) are no longer matched. Do not change this or any other CRM setting. If a name-match list or prompt still appears, do not select a record from it: close it with its own button and continue the form. A match on 名称 alone is not a duplicate when the name is `/` or a form of address; judge duplicates by 联系电话 (or the contact ID) and, for a full company name, by that name as well, then follow step 3.
++
 +1. First inspect the available browser tabs for an existing `admin.bundor.cn` CRM tab and reuse it by default, preserving any in-progress work. A CRM tab showing an open 分配线索 dialog belongs to an earlier run that is waiting for a person to confirm: leave that tab untouched and use another CRM tab without a dialog. Open `https://admin.bundor.cn` in a new tab only if no suitable existing tab is available, and open at most one new CRM tab per run. Check the existing session and use the normal login flow only if needed, then open **销售线索 → 添加**. Use the live form labels and options rather than assuming the layout is unchanged. Treat every prefilled value as unverified state from a prior form: inspect and explicitly replace or clear fields such as 兴趣产品、线索来源、线索等级 and 付费类型 for the current customer.
  2. Fill the mapped fields. The CRM's DOM snapshot is minimal — form inputs and dropdown triggers often have no accessible name, so a pure role/label locator cannot tell fields apart. First enumerate the form's inputs via their geometry and nearest form-item label (for example an `evaluate` over `getBoundingClientRect` plus the closest label text) to build a field-to-coordinate map, then act by coordinate clicks. The editable text fields are typically 名称/联系电话/邮箱/兴趣产品/客户地址/公司网址/备注 textareas; 线索来源、线索等级、付费类型 and the region fields are disabled-looking inputs that open a selection table when clicked. For 地区, when the phone attribution identifies a city, open 市级 directly, search for the city in 查询 (type + Enter), and select the matching city; the CRM fills its parent region, country, and province automatically. Verify the selected city and populated parent fields against the attribution, especially for names shared by multiple places. If only a province or country is verified, select the most specific supported level. Do not guess missing levels. If the region selector cannot be operated, enter the verified phone-number attribution in 客户地址 (for example, `浙江省杭州市`) as a fallback and report that the structured region fields could not be set. Put the image, list, or spreadsheet summary in **备注**; do not upload the attachment.
  3. Review the filled form, then click **保存**, unless the user asks to stop before saving. For ordinary runs, watch for duplicate-lead feedback and inspect the existing record and owner before taking another action. If it belongs to the same salesperson, do not create or assign another lead; tell the user whose record it matches. For explicit test runs, follow the exception above.
@@ -487,8 +489,8 @@
  For multiple customer conversations in one request, read and qualify each conversation separately, then save eligible leads one at a time under the applicable duplicate rules. Open assignment for newly saved leads in the same order using the rotation above. Track each customer, phone, saved record, chosen salesperson, and verification result so records cannot be mixed up. For a partial run, stop immediately before the action the user names. If stopping before 保存, leave the completed add form open. Do not claim the stopped action succeeded.
  
  Report saved records, assignees, duplicates, and unresolved fields. For a single inquiry, stop at the applicable endpoint: the test or partial-run stopping point, verified assignment, or a confirmed duplicate in an ordinary run. Do not scan other conversations or create additional leads beyond the task's authorized scope.
---- /dev/null	2026-12-07 18:23:35
-+++ 修改后/销售轮转.txt	2026-12-04 14:12:37
+--- /dev/null	2026-12-08 21:54:23
++++ 修改后/销售轮转.txt	2026-12-08 21:54:23
 @@ -0,0 +1,11 @@
 +# 销售员轮转名单（钉钉 CRM 监听器读取）
 +# - 每行一个名字，从上到下轮流，最后一个之后回到第一个。

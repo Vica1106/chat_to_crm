@@ -1,0 +1,3 @@
+interface:
+  display_name: "chat-to-bundor-crm"
+  short_description: "从客户端或网页聊天读取询盘并录入般德销售线索"

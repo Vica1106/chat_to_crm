@@ -1,0 +1,503 @@
+--- 原版/listener.py	2026-12-04 13:47:01
++++ 修改后/listener.py	2026-12-04 15:13:17
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ """Relay authorized DingTalk direct messages to the Bundor CRM skill."""
+ import asyncio
++import ctypes
+ import fcntl
+ import hashlib
+ import json
+@@ -10,6 +11,7 @@
+ import re
+ import secrets
+ import shutil
++import signal
+ import sqlite3
+ import subprocess
+ import threading
+@@ -39,36 +41,265 @@
+ CRM_RECEIPT_TEXT = {
+     "assigned": "线索已保存，销售员分配已确认。",
+     "pending_assignment": "线索已保存，销售员已选好，停在「确定」前。",
+-    "saved_unassigned": "线索已保存，销售员分配仍需处理。",
++    "saved_unassigned": "线索已保存，但销售员还没分配。",
+     "draft": "表单已填写，停在「保存」前。",
+     "duplicate": "CRM 已有匹配线索，本次没有新建。",
+-    "not_qualified": "询盘不符合录入条件，本次未新建线索。",
+-    "chat_blocked": "无法核实旺旺会话，请检查旺旺窗口后再处理。",
+-    "crm_blocked": "流程在 CRM 步骤受阻，请先核实当前 CRM 状态。",
+-    "not_applicable": "这条消息未指定可执行的旺旺线索录入任务。",
+-    "needs_review": "任务结果需要核对。请先查 CRM 状态，再决定是否重发。",
++    "not_qualified": "询盘不符合录入条件，本次没有新建线索。",
++    "chat_blocked": "旺旺这一步没完成，CRM 未改动。",
++    "crm_blocked": "流程在 CRM 步骤受阻。",
++    "not_applicable": "这条消息没有可执行的旺旺线索录入任务。",
++    "needs_review": "结果需要人工核对。",
++    # 以下状态只由监听器自己产生，不在 RECEIPT_SCOPE 里提供给模型。
++    "skipped": "本单没有运行，CRM 未改动。",
+ }
++# 没有原因码时，按状态给的默认处理建议。正常完成的状态不需要。
++DEFAULT_ACTION = {
++    "chat_blocked": "在监听器那台 Mac 上检查旺旺窗口，然后重发。",
++    "crm_blocked": "先查 CRM 当前状态，再决定是否重发。",
++    "saved_unassigned": "在 CRM 里手动分配销售员。",
++    "needs_review": "先查 CRM 状态和监听器那台 Mac 上的报告，再决定是否重发。",
++}
++# 原因码 → (可搭配的状态码, 原因, 处理)。回执只用这里的固定文字，不转发模型写的内容：
++# 报告里有客户姓名和电话，旺旺聊天内容也可能夹带写给模型的指令。
++RECEIPT_REASONS = {
++    "wangwang_no_window": ({"chat_blocked"}, "Codex 连不上旺旺窗口。",
++                           "在监听器那台 Mac 上确认旺旺已打开并登录、窗口没有被关掉，然后重发。"),
++    "wangwang_hidden": ({"chat_blocked", "skipped"},
++                        "旺旺窗口不在当前显示的桌面上（在另一个桌面、被最小化，或屏幕已锁定），Codex 无法滚动查看聊天记录。",
++                        "把旺旺窗口放到当前显示的桌面上（在 Dock 里右键旺旺 →「选项」→「分配给：所有桌面」），然后重发。"),
++    "wangwang_login": ({"chat_blocked"}, "旺旺要求登录，或有弹窗挡住了界面。",
++                       "在监听器那台 Mac 上处理旺旺的登录或弹窗，然后重发。"),
++    "conversation_not_found": ({"chat_blocked"}, "旺旺里找不到消息指定的账号或会话。",
++                               "核对消息里的旺旺账号，或先在旺旺里打开这个会话，然后重发。"),
++    "navigation_stuck": ({"chat_blocked"}, "旺旺停在某个页面，退不回消息列表。",
++                         "在旺旺里手动回到「消息」页，然后重发。"),
++    "chat_unreadable": ({"chat_blocked"}, "会话内容读不全（例如图片打不开、聊天记录加载失败），无法判断是否符合录入条件。",
++                        "在旺旺里看一下这个会话，再决定是否重发。"),
++    "chrome_no_window": ({"crm_blocked"}, "Codex 连不上 Chrome 窗口。",
++                         "在监听器那台 Mac 上确认 Chrome 已打开、窗口在当前显示的桌面上，然后重发。"),
++    "crm_login": ({"crm_blocked"}, "CRM 要求登录，或登录已过期。",
++                  "在监听器那台 Mac 的 Chrome 里登录 admin.bundor.cn，然后重发。"),
++    "crm_page_error": ({"crm_blocked"}, "CRM 页面打不开、报错或一直在加载。",
++                       "检查网络和 CRM 是否正常，查过 CRM 状态后再决定是否重发。"),
++    "crm_save_rejected": ({"crm_blocked"}, "CRM 拒绝保存（例如必填项或格式不符），线索没有保存。",
++                          "CRM 页面上可能还开着这张表单，先查看再决定是否重发。"),
++    "salesperson_not_found": ({"crm_blocked", "saved_unassigned"}, "销售员表里找不到按轮转应选的人。",
++                              "在 CRM 里手动分配，并核对 销售轮转.txt 里的名字和 CRM 是否一致。"),
++    "assign_dialog_missing": ({"saved_unassigned"}, "找不到分配销售员的入口或弹窗。", "在 CRM 里手动分配。"),
++    "no_contact": ({"not_qualified"}, "询盘里没有电话或其他可录入的联系方式。", ""),
++    "products_unavailable": ({"not_qualified"}, "客服已明确回复没有客户要的产品。", ""),
++    "partial": ({"needs_review"}, "只完成了一部分，或几处结果不一致。",
++                "先查 CRM 和监听器那台 Mac 上的报告，再决定是否重发。"),
++    # 以下原因只由监听器自己判断，不提供给模型。{detail} 只会是退出码或错误类型名。
++    "wangwang_not_started": ({"skipped"}, "监听器那台 Mac 上的旺旺 60 秒内没有启动成功。",
++                             "在那台 Mac 上打开旺旺、确认已登录，然后重发。"),
++    "codex_timeout": ({"needs_review"}, "Codex 运行超过 15 分钟，被监听器停止。",
++                      "CRM 可能停在中间状态，先查 CRM 再决定是否重发。"),
++    "codex_failed": ({"needs_review"}, "Codex 没有正常结束（退出码 {detail}），没有生成报告。",
++                     "在监听器那台 Mac 上确认 Codex 已登录、能正常运行；CRM 可能有部分改动，先查 CRM。"),
++    "no_result": ({"needs_review"}, "Codex 的报告里没有写明结果。",
++                  "查看监听器那台 Mac 上的报告，再查 CRM。"),
++    "listener_error": ({"needs_review"}, "监听器运行出错（{detail}）。",
++                       "查看监听器终端窗口里的输出，再查 CRM。"),
++}
++LISTENER_ONLY_REASONS = {"wangwang_not_started", "codex_timeout", "codex_failed", "no_result", "listener_error"}
++
++# 旺旺 = Apple 芯片 Mac 上运行的 iOS 版「阿里巴巴」。/Applications/阿里巴巴.app 只是启动器，
++# 真正运行的是 …/Wrapper/Alibaba.app（目录名随安装变化，不能写死）。
++WANGWANG_BUNDLE_ID = "com.alibaba.wireless"
++WANGWANG_WRAPPER = "/Wrapper/Alibaba.app"
++# 每单开始前重启旺旺，让界面回到首页。先人工确认重启后仍保持登录，再设 WANGWANG_RESET=1 开启。
++WANGWANG_RESET = os.environ.get("WANGWANG_RESET") == "1"
++# 销售员轮转名单：人员变动时只改这个文件，每单开始时重新读取，不用重启监听器。
++ROTATION_FILE = ROOT / "销售轮转.txt"
+ RECEIPT_SCOPE = """
+-在最终报告的最后一行输出 `DINGTALK_RESULT: 状态码`。这一行只允许一个状态码：
++最终报告的最后两行固定为：
++DINGTALK_REASON: 原因码
++DINGTALK_RESULT: 状态码
++状态码只选一个：
+ assigned=保存并验证分配；pending_assignment=已保存且已选人，最终确定未点；
+ saved_unassigned=已确认保存但分配未完成且未选好销售员；
+ draft=表单已填，按要求停在保存前；duplicate=确认重复，未新建；
+-not_qualified=询盘不符合资格；chat_blocked=旺旺步骤受阻；
++not_qualified=询盘不符合资格；chat_blocked=旺旺步骤受阻，且还没有在 CRM 里填写或保存任何内容；
+ crm_blocked=CRM 步骤受阻且无更精确的已核实状态；
+ not_applicable=没有可执行的录入任务；needs_review=结果不明、部分成功或多条结果不一致。
+-依据实际核实的界面选择状态码。这一行不得带姓名、号码或其他补充信息。详细结果仍写在之前的本地报告中。"""
++原因码只选一个，必须和状态码搭配：
++chat_blocked 可用 wangwang_no_window=连不上旺旺窗口；wangwang_hidden=能读界面或截图，但滚动、拖动一直报 noWindowsAvailable；wangwang_login=旺旺要求登录，或有弹窗挡住且关不掉；conversation_not_found=找不到指定的账号或会话；navigation_stuck=退不回消息列表；chat_unreadable=会话内容读不全，无法判断资格。
++crm_blocked 可用 chrome_no_window=连不上 Chrome 窗口；crm_login=CRM 要求登录；crm_page_error=CRM 页面打不开、报错或一直加载；crm_save_rejected=CRM 拒绝保存；salesperson_not_found=销售员表里找不到应选的人。
++saved_unassigned 可用 assign_dialog_missing=找不到分配入口或弹窗；salesperson_not_found。
++not_qualified 可用 no_contact=没有电话或可用的联系方式；products_unavailable=客服明确说没有所要产品。
++needs_review 可用 partial=只完成一部分或结果不一致。
++正常完成、或没有合适的原因码时写 none。
++依据实际核实的界面选择。这两行不得带姓名、号码或其他补充信息。详细结果仍写在之前的本地报告中。"""
+ 
+ 
+-def receipt_text(report, job_id, has_report):
+-    result = "needs_review"
+-    if has_report:
+-        last_line = report.rstrip().rsplit("\n", 1)[-1].strip()
+-        match = re.fullmatch(r"DINGTALK_RESULT: ([a-z_]+)", last_line)
+-        if match and match[1] in CRM_RECEIPT_TEXT:
+-            result = match[1]
+-    return f"CRM 任务 {job_id[:12]}\n{CRM_RECEIPT_TEXT[result]}"
++def parse_report(report):
++    """从报告最后两行取 (状态码, 原因码)。状态码无效时返回 needs_review + no_result。"""
++    lines = [line.strip().strip("`").strip() for line in report.strip().splitlines() if line.strip()]
++    match = re.fullmatch(r"DINGTALK_RESULT: ([a-z_]+)", lines[-1]) if lines else None
++    if not match or match[1] not in CRM_RECEIPT_TEXT or match[1] == "skipped":
++        return "needs_review", "no_result"
++    result = match[1]
++    reason = re.fullmatch(r"DINGTALK_REASON: ([a-z_]+)", lines[-2]) if len(lines) >= 2 else None
++    if (reason and reason[1] in RECEIPT_REASONS and reason[1] not in LISTENER_ONLY_REASONS
++            and result in RECEIPT_REASONS[reason[1]][0]):
++        return result, reason[1]
++    return result, None
+ 
+ 
++def format_seconds(seconds):
++    seconds = max(0, round(seconds))
++    return f"{seconds} 秒" if seconds < 60 else f"{seconds // 60} 分 {seconds % 60} 秒"
++
++
++def receipt_text(result, job_id, reason=None, seconds=None, detail=""):
++    """钉钉回执：编号和用时、结果，出问题时加上「原因」和「处理」两行。全部是固定文字。"""
++    head = f"CRM 任务 {job_id[:12]}" + (f"（用时 {format_seconds(seconds)}）" if seconds is not None else "")
++    lines = [head, CRM_RECEIPT_TEXT[result]]
++    if reason in RECEIPT_REASONS:
++        _, cause, action = RECEIPT_REASONS[reason]
++        lines.append("原因：" + cause.format(detail=detail))
++    else:
++        action = DEFAULT_ACTION.get(result, "")
++    if action:
++        lines.append("处理：" + action)
++    return "\n".join(lines)
++
++
++def wangwang_process():
++    """返回运行中旺旺的 (pid, 运行路径)；未运行时返回 (None, None)。"""
++    try:
++        out = subprocess.run(["ps", "-axww", "-o", "pid=,comm="], capture_output=True,
++                             text=True, timeout=10, check=False).stdout
++    except (OSError, subprocess.TimeoutExpired):
++        return None, None
++    for line in out.splitlines():
++        pid, _, comm = line.strip().partition(" ")
++        if WANGWANG_WRAPPER + "/" in comm:
++            path = comm.split(WANGWANG_WRAPPER + "/", 1)[0] + WANGWANG_WRAPPER
++            # 电脑操作工具在报错里列出的是 /var/folders/…，不带 /private 前缀。
++            if path.startswith("/private/"):
++                path = path[len("/private"):]
++            return int(pid), path
++    return None, None
++
++
++def load_rotation():
++    """读取 销售轮转.txt：每行一个名字，# 后面是注释。文件缺失或为空时返回 []，沿用技能里的默认顺序。"""
++    try:
++        lines = ROTATION_FILE.read_text(encoding="utf-8").splitlines()
++    except (OSError, UnicodeError):
++        return []
++    names = []
++    for line in lines:
++        name = line.split("#", 1)[0].strip()
++        if name and len(name) <= 20 and name not in names:
++            names.append(name)
++    return names
++
++
++def ensure_wangwang(reset=False, launch_timeout=60, settle=8):
++    """确保旺旺在运行；需要时启动并等待初始化。返回 (pid, 运行路径)。"""
++    pid, path = wangwang_process()
++    if pid and reset:
++        try:
++            os.kill(pid, signal.SIGTERM)
++        except ProcessLookupError:
++            pass
++        for _ in range(15):
++            time.sleep(1)
++            if wangwang_process()[0] != pid:
++                break
++        pid = None
++    if not pid:
++        subprocess.run(["open", "-b", WANGWANG_BUNDLE_ID], capture_output=True, timeout=15, check=False)
++        deadline = time.monotonic() + launch_timeout
++        while time.monotonic() < deadline:
++            time.sleep(2)
++            pid, path = wangwang_process()
++            if pid:
++                # 22:02 那次失败时，新进程启动后约 2 秒内还没有窗口和辅助功能接口。
++                time.sleep(settle)
++                break
++    return pid, path
++
++
++class _CGRect(ctypes.Structure):
++    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("w", ctypes.c_double), ("h", ctypes.c_double)]
++
++
++def wangwang_window_on_screen(pid):
++    """旺旺有没有显示在屏幕上的主窗口（任一显示器的当前桌面）。
++    窗口在另一个桌面或被最小化时，Codex 能读界面、能截图，但滚动报 noWindowsAvailable（12-04 62909ee941f5）。
++    返回 True/False；查不了时返回 None，不拦单。设 WANGWANG_WINDOW_CHECK=0 可关掉这项检查。"""
++    if os.environ.get("WANGWANG_WINDOW_CHECK") == "0":
++        return None
++    try:
++        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
++        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
++        ref = ctypes.c_void_p
++        cg.CGWindowListCopyWindowInfo.restype, cg.CGWindowListCopyWindowInfo.argtypes = ref, [ctypes.c_uint32, ctypes.c_uint32]
++        cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
++        cg.CGRectMakeWithDictionaryRepresentation.argtypes = [ref, ctypes.POINTER(_CGRect)]
++        cf.CFArrayGetCount.restype, cf.CFArrayGetCount.argtypes = ctypes.c_long, [ref]
++        cf.CFArrayGetValueAtIndex.restype, cf.CFArrayGetValueAtIndex.argtypes = ref, [ref, ctypes.c_long]
++        cf.CFDictionaryGetValue.restype, cf.CFDictionaryGetValue.argtypes = ref, [ref, ref]
++        cf.CFNumberGetValue.restype, cf.CFNumberGetValue.argtypes = ctypes.c_bool, [ref, ctypes.c_long, ref]
++        cf.CFRelease.argtypes = [ref]
++        key_pid, key_layer, key_alpha, key_bounds = (
++            ref.in_dll(cg, name) for name in ("kCGWindowOwnerPID", "kCGWindowLayer", "kCGWindowAlpha", "kCGWindowBounds"))
++    except (OSError, AttributeError, ValueError):
++        return None
++
++    def number(window, key, ctype, cf_type):
++        value, out = cf.CFDictionaryGetValue(window, key), ctype()
++        return out.value if value and cf.CFNumberGetValue(value, cf_type, ctypes.byref(out)) else None
++
++    # 1 = 只列当前显示在屏幕上的窗口，16 = 不含桌面图标。不需要屏幕录制权限。
++    windows = cg.CGWindowListCopyWindowInfo(1 | 16, 0)
++    if not windows:
++        return None
++    try:
++        for i in range(cf.CFArrayGetCount(windows)):
++            window = cf.CFArrayGetValueAtIndex(windows, i)
++            # 4 = kCFNumberSInt64Type，6 = kCFNumberFloat64Type。
++            if number(window, key_pid, ctypes.c_int64, 4) != pid or number(window, key_layer, ctypes.c_int64, 4) != 0:
++                continue
++            if (number(window, key_alpha, ctypes.c_double, 6) or 0) <= 0:
++                continue
++            rect, bounds = _CGRect(), cf.CFDictionaryGetValue(window, key_bounds)
++            # 旺旺的主窗口约 288×545；顶部那几条 33 像素高的窗口不算。
++            if bounds and cg.CGRectMakeWithDictionaryRepresentation(bounds, ctypes.byref(rect)) and min(rect.w, rect.h) >= 200:
++                return True
++        return False
++    finally:
++        cf.CFRelease(windows)
++
++
++def run_job(scope, message, output, timeout, job_id, rotation=()):
++    """在同一个串行 worker 里做旺旺预检并运行 Codex，避免预检打断上一单。
++    返回 (Codex 运行结果或 None, 旺旺 PID, 没运行时的原因码)。"""
++    pid, path = ensure_wangwang(reset=WANGWANG_RESET)
++    if not pid:
++        return None, None, "wangwang_not_started"
++    visible = wangwang_window_on_screen(pid)
++    for _ in range(2):  # 切换桌面的动画期间可能短暂查不到，再看两次。
++        if visible is not False:
++            break
++        time.sleep(2)
++        visible = wangwang_window_on_screen(pid)
++    if visible is False:
++        return None, pid, "wangwang_hidden"
++    preflight = (f"\n\n本单编号 {job_id[:12]}。旺旺预检（监听器在本单开始前完成）：旺旺 PID {pid}，"
++                 f"运行路径 {path}。按技能里的 getWangwang 连接，把这个路径作为第一个候选；"
++                 f"不要关闭旺旺窗口。")
++    if rotation:
++        order = " → ".join([*rotation, rotation[0]])
++        preflight += (f"\n销售员轮转（监听器配置文件 销售轮转.txt，代替技能里的默认顺序）：{order}。"
++                      f"钉钉消息若指定了销售员或顺序，以消息为准。")
++    return run_codex(scope + preflight, message, output, timeout), pid, None
++
++
+ def post_receipt(webhook, expires_ms, text):
+     try:
+         url = urlsplit(webhook or "")
+@@ -126,44 +357,82 @@
+             raise SystemExit("A CRM listener is already running.")
+         self.jobs = sqlite3.connect(reports / "delivery.sqlite3")
+         self.jobs.execute("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, status TEXT NOT NULL)")
++        columns = {row[1] for row in self.jobs.execute("PRAGMA table_info(deliveries)")}
+         with self.jobs:
++            # result=DINGTALK_RESULT 状态码；receipt=回执是否送达（sent 或失败原因）。
++            for column in ("result", "reason", "receipt", "started_at", "finished_at"):
++                if column not in columns:
++                    self.jobs.execute(f"ALTER TABLE deliveries ADD COLUMN {column} TEXT")
++        self.events = reports / "events.jsonl"
++        with self.jobs:
+             interrupted = self.jobs.execute("UPDATE deliveries SET status='needs_review' WHERE status='accepted'").rowcount
+         if interrupted:
+             print(f"{interrupted} earlier CRM job(s) may have been interrupted. Check CRM before resending.", flush=True)
+         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="crm")
+         self.tasks = set()
+ 
++    def log_event(self, job_id, event, **fields):
++        """持久事件日志：只记编号、状态和时间，不记客户信息。"""
++        record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "job": job_id[:12], "event": event, **fields}
++        with self.events.open("a", encoding="utf-8") as log:
++            log.write(json.dumps(record, ensure_ascii=False) + "\n")
++
+     async def submit(self, conversation_id, message_id, message, *, webhook=None, expires_ms=None):
+         job_id = hashlib.sha256(json.dumps([conversation_id, message_id]).encode()).hexdigest()
+         with self.jobs:
+-            row = self.jobs.execute("INSERT OR IGNORE INTO deliveries VALUES (?, 'accepted')", (job_id,))
++            row = self.jobs.execute("INSERT OR IGNORE INTO deliveries (id, status) VALUES (?, 'accepted')", (job_id,))
+         if row.rowcount == 0:
+             print("Ignored a previously accepted DingTalk delivery.", flush=True)
+             return
+         task = asyncio.create_task(self.run(job_id, message, webhook, expires_ms))
+         self.tasks.add(task)
+         task.add_done_callback(self.tasks.discard)
++        self.log_event(job_id, "accepted")
+         print(f"Accepted CRM job {job_id[:12]}.", flush=True)
+ 
+     async def run(self, job_id, message, webhook, expires_ms):
+         output = self.reports / f"{job_id}.txt"
+         loop = asyncio.get_running_loop()
+         status = "needs_review"
+-        report = ""
++        result, reason, detail = "needs_review", "listener_error", "未知"
++        started = time.time()
++        with self.jobs:
++            self.jobs.execute("UPDATE deliveries SET started_at=? WHERE id=?",
++                              (time.strftime("%Y-%m-%dT%H:%M:%S%z"), job_id))
++        rotation = load_rotation()
+         try:
+-            result = await loop.run_in_executor(self.worker, run_codex, self.scope, message, output, 900)
+-            if result.returncode == 0 and output.is_file():
+-                report = output.read_text(encoding="utf-8")
++            codex, wangwang_pid, skip_reason = await loop.run_in_executor(
++                self.worker, run_job, self.scope, message, output, 900, job_id, rotation)
++            if codex is None:
++                status, result, reason = "skipped", "skipped", skip_reason
++                print(f"CRM job {job_id[:12]} skipped before Codex: {skip_reason}.", flush=True)
++            elif codex.returncode == 0 and output.is_file():
+                 status = "report_ready"
++                result, reason = parse_report(output.read_text(encoding="utf-8"))
+                 print(f"CRM job report: {output}", flush=True)
+-        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+-            print(f"CRM job error: {type(error).__name__}", flush=True)
++            else:
++                reason, detail = "codex_failed", str(codex.returncode)
++            self.log_event(job_id, "finished", status=status, result=result, reason=reason, wangwang_pid=wangwang_pid,
++                           rotation=" → ".join(rotation) or "技能默认", seconds=round(time.time() - started))
++        except subprocess.TimeoutExpired:
++            reason = "codex_timeout"
++            print(f"CRM job {job_id[:12]} timed out.", flush=True)
++            self.log_event(job_id, "error", error="TimeoutExpired", reason=reason, seconds=round(time.time() - started))
++        except (OSError, UnicodeError) as error:
++            detail = type(error).__name__
++            print(f"CRM job error: {detail}", flush=True)
++            self.log_event(job_id, "error", error=detail, reason=reason, seconds=round(time.time() - started))
+         finally:
+             with self.jobs:
+-                self.jobs.execute("UPDATE deliveries SET status=? WHERE id=?", (status, job_id))
++                self.jobs.execute("UPDATE deliveries SET status=?, result=?, reason=?, finished_at=? WHERE id=?",
++                                  (status, result, reason, time.strftime("%Y-%m-%dT%H:%M:%S%z"), job_id))
+             if status == "needs_review":
+                 print(f"CRM job {job_id[:12]} did not complete normally. Check CRM before resending.", flush=True)
+-        error = await asyncio.to_thread(post_receipt, webhook, expires_ms, receipt_text(report, job_id, status == "report_ready"))
++        text = receipt_text(result, job_id, reason, time.time() - started, detail)
++        error = await asyncio.to_thread(post_receipt, webhook, expires_ms, text)
++        with self.jobs:
++            self.jobs.execute("UPDATE deliveries SET receipt=? WHERE id=?", (error or "sent", job_id))
++        self.log_event(job_id, "receipt", receipt=error or "sent")
+         if error:
+             print(f"CRM job {job_id[:12]} receipt not sent: {error}", flush=True)
+         else:
+--- 原版/SKILL.md	2026-12-04 13:47:01
++++ 修改后/SKILL.md	2026-12-07 18:23:05
+@@ -13,14 +13,56 @@
+ 
+ For a test run, stop before the final **确定** that would assign the salesperson. If the test lead is saved, select the intended salesperson and leave the assignment dialog open. If the user specifies an earlier stopping point, stop there. Report the selected salesperson as pending confirmation.
+ 
++In a test run, begin **备注** with `【测试 <本单编号>】` (the job number the task gives you, or `【测试】` if none), even when the user asks you to keep the real name and phone, so the test record can be found and cleaned up later.
++
+ ## Choose the chat mode
+ 
+ Select the open chat app with Computer Use. On macOS, get it by app name or path; on Windows, select the intended window from the available window inventory. Read its accessibility state and screenshots, and scroll within the current conversation. Open images in the client to verify small text.
+ 
+ Inspect the current conversation before navigating, then read its relevant history. Keep customer messages distinct from seller replies and automated messages. Verify every phone digit, product model, and quantity against the visible chat or opened image. Record the platform/account, company or name, phone, request, and source evidence. Do not infer the customer name from a public phone search.
+ 
+-Chat-UI mechanics observed on 旺旺 (Ali1688Buyer on macOS): message-pane scrolling moves only a few pixels per wheel step, so page through history with repeated small scrolls, re-observing between batches; dragging the scrollbar thumb does not work. A single click on an image attachment does not enlarge it — double-click to open the viewer before reading small text such as list rows. If a scroll reports `surface_replaced`, re-observe the window state once before retrying; do not repeat the same coordinate action.
++### Attach to 旺旺 on macOS
+ 
++旺旺 here is the iOS 阿里巴巴 app (bundle `com.alibaba.wireless`) running on an Apple silicon Mac. Two entries share that bundle ID: `/Applications/阿里巴巴.app` is only a launcher; the running copy lives at a `…/Wrapper/Alibaba.app` path whose folder name changes between installs, so never hard-code it. Attach with this helper; pass the path from the task's 旺旺预检 line if there is one:
++
++```js
++async function getWangwang(hint) {
++  const attempt = async (id) => { try { return await cua.getApp(id); } catch (e) { return String(e?.message ?? e); } };
++  for (let i = 0; i < 8; i++) {
++    for (const id of [hint, 'com.alibaba.wireless'].filter(Boolean)) {
++      const r = await attempt(id);
++      if (typeof r !== 'string') return r;
++      const m = r.match(/(\/(?:private\/)?var\/folders\/[^,\s]+?\/Wrapper\/Alibaba\.app)/);
++      if (m) { const r2 = await attempt(m[1]); if (typeof r2 !== 'string') return r2; }
++    }
++    await new Promise((done) => setTimeout(done, 5000));
++  }
++  throw new Error('旺旺 40 秒内没有可用窗口');
++}
++let ww = await getWangwang(/* 预检路径，或 undefined */);
++```
++
++`Running application not found` right after `getApp` usually means the app is still starting (macOS launches it on demand and it has no window for a few seconds), so keep waiting as the helper does; do not report a blocker before it gives up. Calling `getApp` with the running path also gives a running app with no window a new window. Do not use Finder, AppleScript or `cua.computer.launch_app` (not available on this Mac) to start it. If an action returns `noWindowsAvailable`, call `getWangwang` again and re-read the accessibility tree; recover at most twice, then report. If attaching, screenshots and accessibility reads keep working but scroll or drag still returns `noWindowsAvailable`, the window is not on the visible desktop (it is on another Space, minimized, or the screen is locked). Recovering again will not help: after one recovery, stop and report that the 旺旺 window is not on the visible desktop. Do not try to move, raise or un-minimize the window.
++
++**Never close the 旺旺 window.** Do not click the window's 关闭按钮, 全屏幕按钮 or 最小化按钮, and do not press Cmd+W or Cmd+Q in it. Closing the window ends the app's only scene, the app quits about 40 seconds later, and the next run finds no app to attach to. To leave a page, use the app's own back button.
++
++### Navigate to the target conversation in 旺旺
++
++**Every run starts and ends on the 消息 list.** The 消息 list is showing when the accessibility tree has the title text `消息` together with the buttons `清除未读` and `new ww navbar icon add`.
++
++**Going back one page.** Every page has a `<` back arrow at the left end of its title bar, on the same row as the page title; it returns to the previous page.
++- On a **chat page** the arrow is not in the accessibility tree (it never appeared in any run). Click it by coordinate: it sits just left of the chat title (the customer name), about `[31, 97]` in the window screenshot (576×1090). Look at the latest screenshot before clicking and click the `<` glyph on the title row. The first message's avatar sits just below the title bar, so do not click below the title row.
++- On other pages (个人信息页, search), click the back button from the accessibility tree when there is one (`alm navi back`, `返回` or `v6 ww navbar icon back`); otherwise click the same `<` position.
++- Re-read the accessibility tree after every back click before clicking again. Do not report that the back button cannot be found: on a chat page it is always the `<` at that position.
++
++1. Close any popup that covers the page with its own button (for example `passkey close`).
++2. If the 消息 list is not showing, go back one page at a time until it is, at most 10 times. Exception: when the task says to process the conversation already open in 旺旺, read that chat first and go back afterwards (step 5). A chat opened through 在线沟通 goes back through 个人信息页 and the search page, and an earlier run may have left several such layers, so passing through those pages, even alternating between a chat and 个人信息页, is expected: keep going back.
++3. For a named conversation (the task gives the chat's name or account): **never use the 搜索 field, `网络中查找联系人`, 个人信息页 or 在线沟通** to reach it, and do not click the chat page's top-right icon or its title, which open 个人信息页. Each of these adds pages that later runs cannot back out of. Find the conversation in the 消息 list instead: read the conversation names from the top, scroll the list down in small steps, re-read after each scroll, and open the conversation whose name matches the given name exactly. A long name may be cut off with `…` in the list; open that conversation and compare its full chat title. Check that the chat title matches the given name before reading. For “最新”, open the first conversation in the 消息 list.
++4. If the 消息 list cannot be reached after 10 back clicks, report the blocker as `旺旺页面无法返回消息列表` without closing the window. If no conversation in the 消息 list matches the given name exactly by the end of the list, or after about 50 conversations, report that the conversation was not found: do not search for it and do not open a different conversation. If more than one conversation matches, report that instead of choosing one.
++5. **Go back to the 消息 list as soon as you have recorded what you need from the conversation**, before switching to CRM. Then, before writing the final report, check once more that 旺旺 shows the 消息 list and go back if it does not. Do this whatever the outcome: success, test stop, duplicate, not qualified or blocker. Say in the report whether 旺旺 was left on the 消息 list.
++
++Chat-UI mechanics observed on 旺旺 (阿里巴巴 iOS app on macOS): message-pane scrolling moves only a few pixels per wheel step, so page through history with repeated small scrolls, re-observing between batches; dragging the scrollbar thumb does not work. A single click on an image attachment does not enlarge it — double-click to open the viewer before reading small text such as list rows. If a scroll reports `surface_replaced`, re-observe the window state once before retrying; do not repeat the same coordinate action.
++
+ Read customer images, lists, and spreadsheet attachments (such as `.xlsx`, `.xls`, or `.csv`) from the chat. For a spreadsheet, open or download it through the authorized chat UI and inspect the relevant sheets and nonempty rows. Summarize the contents in text for CRM 备注. Preserve the details needed for a quote, especially product names, models, specifications, quantities, and any stated delivery or pricing requirements. Mark illegible or uncertain details as unknown; do not guess. Do not upload chat attachments to CRM.
+ 
+ ## Qualify and map fields
+@@ -36,7 +78,7 @@
+ | 名称 | Customer's full company name or stated form of address; `/` if absent. |
+ | 联系电话 | Phone number from the chat or supplied separately by the user for this inquiry. Keep any additional WeChat contact in the appropriate available field or notes. |
+ | 线索等级 | `A` when product parameters are complete; `B` for a product outside the pricing tool but within Bundor's known capabilities; `C` when parameters are incomplete. Do not assume capability when uncertain. |
+-| 地区 | Search the phone number on Baidu, typing the query into the homepage search box rather than jumping straight to a `/s?wd=` URL (both can trigger the security slider, but the homepage path is no worse and gives a clean first attempt). Use the displayed number attribution for country/province/city and note the source in the result report. If the Baidu security slider appears, never bypass it: ask the user to complete it manually when they are available, otherwise fall back to `中国` only. Do not guess the province or city. |
++| 地区 | Search the phone number on Baidu, typing the query into the homepage search box rather than jumping straight to a `/s?wd=` URL (both can trigger the security slider, but the homepage path is no worse and gives a clean first attempt). Reuse an existing Baidu tab (title ending in `_百度搜索`, or a baidu.com URL) when there is one; otherwise open one. After recording the attribution, close the Baidu tab you opened this run, first checking that the active tab is that Baidu page; never close a tab you did not open. Use the displayed number attribution for country/province/city and note the source in the result report. If the Baidu security slider appears, never bypass it: ask the user to complete it manually when they are available, otherwise fall back to `中国` only. Do not guess the province or city. |
+ | 线索来源 | The actual originating channel, using the matching CRM option. For example, a verified 1688 conversation from the 般德 account maps to `阿里巴巴（般德）`. Use `/` or leave blank according to the form if the original source is unknown. |
+ | 付费类型 | `付费`. |
+ | 兴趣产品 | Product categories supported by the customer's messages or list; use `其他类` if none can be identified. |
+@@ -48,14 +90,24 @@
+ 
+ When a CRM form operation or its options remain in a loading state, wait at least 3 seconds before judging that it failed or using a fallback. Re-observe the UI after waiting and continue if it has loaded.
+ 
+-1. First inspect the available browser tabs for an existing `admin.bundor.cn` CRM tab and reuse it by default, preserving any in-progress work. Open `https://admin.bundor.cn` in a new tab only if no suitable existing tab is available. Check the existing session and use the normal login flow only if needed, then open **销售线索 → 添加**. Use the live form labels and options rather than assuming the layout is unchanged. Treat every prefilled value as unverified state from a prior form: inspect and explicitly replace or clear fields such as 兴趣产品、线索来源、线索等级 and 付费类型 for the current customer.
++1. First inspect the available browser tabs for an existing `admin.bundor.cn` CRM tab and reuse it by default, preserving any in-progress work. A CRM tab showing an open 分配线索 dialog belongs to an earlier run that is waiting for a person to confirm: leave that tab untouched and use another CRM tab without a dialog. Open `https://admin.bundor.cn` in a new tab only if no suitable existing tab is available, and open at most one new CRM tab per run. Check the existing session and use the normal login flow only if needed, then open **销售线索 → 添加**. Use the live form labels and options rather than assuming the layout is unchanged. Treat every prefilled value as unverified state from a prior form: inspect and explicitly replace or clear fields such as 兴趣产品、线索来源、线索等级 and 付费类型 for the current customer.
+ 2. Fill the mapped fields. The CRM's DOM snapshot is minimal — form inputs and dropdown triggers often have no accessible name, so a pure role/label locator cannot tell fields apart. First enumerate the form's inputs via their geometry and nearest form-item label (for example an `evaluate` over `getBoundingClientRect` plus the closest label text) to build a field-to-coordinate map, then act by coordinate clicks. The editable text fields are typically 名称/联系电话/邮箱/兴趣产品/客户地址/公司网址/备注 textareas; 线索来源、线索等级、付费类型 and the region fields are disabled-looking inputs that open a selection table when clicked. For 地区, when the phone attribution identifies a city, open 市级 directly, search for the city in 查询 (type + Enter), and select the matching city; the CRM fills its parent region, country, and province automatically. Verify the selected city and populated parent fields against the attribution, especially for names shared by multiple places. If only a province or country is verified, select the most specific supported level. Do not guess missing levels. If the region selector cannot be operated, enter the verified phone-number attribution in 客户地址 (for example, `浙江省杭州市`) as a fallback and report that the structured region fields could not be set. Put the image, list, or spreadsheet summary in **备注**; do not upload the attachment.
+ 3. Review the filled form, then click **保存**, unless the user asks to stop before saving. For ordinary runs, watch for duplicate-lead feedback and inspect the existing record and owner before taking another action. If it belongs to the same salesperson, do not create or assign another lead; tell the user whose record it matches. For explicit test runs, follow the exception above.
+ 4. Verify success in the CRM list or detail view using the customer name and phone. The list's search box may also be an unnamed input — locate it by geometry, then search by phone number (the most reliable key when the name carries a test suffix). Never claim a lead was saved from a click alone.
+ 5. For each newly saved lead that needs assignment, open its record by double-clicking the **名称** cell in the list (the 序号/单据 column can be too narrow for a reliable double-click), or skip the record view entirely: select the row and use the list toolbar's **分配** button to open the assignment dialog directly. Open the 销售员 selector, and use its personnel table (编码/名称, with 查询 and pagination) to find and select the exact matching row. The query field may accept a name even though the main 销售员 field is read-only. For a test run or a request to stop before **确定**, leave the dialog open with the salesperson selected. Otherwise, click **确定** and verify the assignee on the record or list before reporting a successful assignment.
+ 
+-Default salesperson rotation: **陈克超 → 孔莎莎 → 裴智颖 → 夏延文 → 陈克超**. The user's current instruction can replace this order, specify an assignee, or skip named people for that run. Before the first assignment, inspect the most recent relevant lead in the CRM list that actually has a salesperson. Its 待接收 or 已接收 status does not by itself remove it from rotation. If its assignee appears in the applicable order, start with the next person in that order who has not been skipped, wrapping around as needed. If its assignee is outside that order or the list does not reliably show the latest assignment, start with the first unskipped person. Advance to the next unskipped person only after a verified successful assignment. Keep one salesperson per newly saved lead unless the user directs otherwise.
++Default salesperson rotation: **陈克超 → 孔莎莎 → 裴智颖 → 夏延文 → 陈克超**. When the task includes a 销售员轮转 line from the listener (read from its `销售轮转.txt`), that order replaces this default for the run. The user's current instruction can replace either order, specify an assignee, or skip named people for that run.
+ 
++Before the first assignment, open the 销售线索 list in its default order (newest first) and go down from the top:
++- Skip leads whose 销售员 is empty (not yet assigned, including test leads waiting for confirmation).
++- Skip leads whose 销售员 is not in the applicable order, such as 陈举超 of 关林店. Note that 陈举超 differs from 陈克超 by one character.
++- The first remaining lead decides: choose the next person after its 销售员 in the order who has not been skipped, wrapping around. Its 待接收 or 已接收 status does not matter.
++- If no such lead is visible on the first page, start with the first unskipped person.
++
++Only the 销售员 shown on saved leads counts. Never advance from a person who was only selected and not confirmed, such as one picked in an earlier test whose dialog was left open. Within one run, after a verified successful assignment, the next new lead goes to the next unskipped person. Keep one salesperson per newly saved lead unless the user directs otherwise.
++
++In the personnel table, read the 名称 cell as text (from the accessibility tree or a zoomed screenshot) and confirm it matches the intended person exactly before selecting it. In the report, name the lead that decided the choice, for example `轮转依据：列表第 2 行 <客户名称>，销售员 裴智颖 → 本次 夏延文`.
++
+ For multiple customer conversations in one request, read and qualify each conversation separately, then save eligible leads one at a time under the applicable duplicate rules. Open assignment for newly saved leads in the same order using the rotation above. Track each customer, phone, saved record, chosen salesperson, and verification result so records cannot be mixed up. For a partial run, stop immediately before the action the user names. If stopping before 保存, leave the completed add form open. Do not claim the stopped action succeeded.
+ 
+ Report saved records, assignees, duplicates, and unresolved fields. For a single inquiry, stop at the applicable endpoint: the test or partial-run stopping point, verified assignment, or a confirmed duplicate in an ordinary run. Do not scan other conversations or create additional leads beyond the task's authorized scope.
+--- /dev/null	2026-12-07 18:23:35
++++ 修改后/销售轮转.txt	2026-12-04 14:12:37
+@@ -0,0 +1,11 @@
++# 销售员轮转名单（钉钉 CRM 监听器读取）
++# - 每行一个名字，从上到下轮流，最后一个之后回到第一个。
++# - 人员变动时只改这个文件。每单开始时重新读取，不用重启监听器。
++# - 暂停某人：在名字前加 #。名字必须和 CRM 销售员表里的「名称」完全一致。
++# - 文件删掉或全部注释掉时，使用技能里的默认顺序。
++#
++# 顺序于 2026-12-04 确认。
++陈克超
++孔莎莎
++裴智颖
++夏延文

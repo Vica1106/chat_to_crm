@@ -265,27 +265,58 @@
          if not all(re.fullmatch(r"(?:user|staff):[^,\s]+", sender) and not sender.endswith(":None") for sender in senders):
 --- 12-08版/SKILL.md
 +++ 网页版/SKILL.md
-@@ -17,8 +17,10 @@
+@@ -17,8 +17,12 @@
  
  ## Choose the chat mode
  
 -Select the open chat app with Computer Use. On macOS, get it by app name or path; on Windows, select the intended window from the available window inventory. Read its accessibility state and screenshots, and scroll within the current conversation. Open images in the client to verify small text.
 +**Web extraction.** When the task includes a **网页版旺旺读取结果** section from the listener, the conversations have already been read, read-only, from 1688 网页版旺旺, and their messages, images and attachments saved as files. Use only those files for the chat: do not attach to, open or operate the 旺旺 app, and skip **Attach to 旺旺 on macOS** and **Navigate to the target conversation in 旺旺** below. Follow **Read the web extraction**.
  
-+**Native app.** Otherwise (the listener runs with `CHAT_SOURCE=app`, or there is no extraction section), select the open chat app with Computer Use. On macOS, get it by app name or path; on Windows, select the intended window from the available window inventory. Read its accessibility state and screenshots, and scroll within the current conversation. Open images in the client to verify small text.
++**Read 网页版旺旺 yourself.** When there is no extraction section and the task does not come from the listener (a listener task asks for a final `DINGTALK_RESULT:` line), and the web reader is installed in the listener folder, run the reader yourself to produce the same files. Follow **Read 网页版旺旺 yourself**, then **Read the web extraction**. Do not operate the 旺旺 app in this mode either.
++
++**Native app.** Otherwise (the listener runs with `CHAT_SOURCE=app`, the web reader is not installed, or the user asks for the app), select the open chat app with Computer Use. On macOS, get it by app name or path; on Windows, select the intended window from the available window inventory. Read its accessibility state and screenshots, and scroll within the current conversation. Open images in the client to verify small text.
 +
  Inspect the current conversation before navigating, then read its relevant history. Keep customer messages distinct from seller replies and automated messages. Verify every phone digit, product model, and quantity against the visible chat or opened image. Record the platform/account, company or name, phone, request, and source evidence. Do not infer the customer name from a public phone search.
  
  ### Attach to 旺旺 on macOS
-@@ -63,6 +65,20 @@
+@@ -63,6 +67,49 @@
  
  Chat-UI mechanics observed on 旺旺 (阿里巴巴 iOS app on macOS): message-pane scrolling moves only a few pixels per wheel step, so page through history with repeated small scrolls, re-observing between batches; dragging the scrollbar thumb does not work. A single click on an image attachment does not enlarge it — double-click to open the viewer before reading small text such as list rows. If a scroll reports `surface_replaced`, re-observe the window state once before retrying; do not repeat the same coordinate action.
  
++### Read 网页版旺旺 yourself
++
++Use this only outside listener tasks, as described under **Choose the chat mode**. The reader is `wangwang_web/ww_extract.py` in the listener folder, usually `~/Downloads/DingTalk-CRM-Mac` (the folder that holds `listener.py`). Run every command from that folder with its own Python, `.venv/bin/python`. If the reader or `.venv/bin/python` is not there, ask the user where the listener folder is.
++
++The reader starts Google Chrome in the background and needs network access and write access to `~/.ww-web-extractor/` and the run folder, so it cannot run inside a sandbox: ask for permission to run it outside the sandbox. If that is refused, give the user the commands below to run themselves and continue from the files they produce.
++
++1. List the conversations: `.venv/bin/python wangwang_web/ww_extract.py list --all`. It prints one JSON object; each entry of `conversations` has `id`, `name`, `time` and `unread`.
++2. Choose the conversations the way the listener does:
++   - The task names a conversation: use the entry whose `name` equals that name exactly. If none does, report `conversation_not_found`; if more than one does, report that instead of choosing. Process at most 3 conversations per run.
++   - The task says 最新, 最近, 刚才 or 当前 without a name: use the entry with the most recent `time`. Pinned conversations stay at the top of the list whatever their time, so do not just take the first entry.
++   - Otherwise ask the user which conversation to process, and do not open any.
++
++   Opening a conversation marks its unread messages as read for the human customer-service staff. Run `get` only for the chosen conversations, never to look around.
++3. Create a run folder `crm-runs/manual-<YYYYMMDD-HHMMSS>` in the listener folder with mode 700, and for the Nth chosen conversation run:
++
++   ```bash
++   .venv/bin/python wangwang_web/ww_extract.py get --id '<id>' --max-pages 20 \
++     --images crm-runs/<run>/chat-N-images --files crm-runs/<run>/chat-N-files --out crm-runs/<run>/chat-N.json
++   ```
++
++   Quote the `id`: it contains `#` and `@`.
++4. Each command's JSON has `ok`. If `ok` is false, stop before CRM and report by `reason`:
++   - `login_required` or `verification_required`: the 网页版旺旺 login has expired or the site wants a slider check. Tell the user to run `.venv/bin/python wangwang_web/ww_extract.py login` in the listener folder and to log in in the Chrome window that opens. Never complete the login, slider or any other verification yourself.
++   - `conversation_not_found` or `identity_unconfirmed`: report `conversation_not_found`.
++   - Anything else (`page_structure_changed`, `timeout`, `browser_error`, …): report that the web reader failed and give the `reason`, then ask whether to use the 旺旺 app instead. Do not switch to the app on your own.
++5. Read the `chat-N.json` files as described in **Read the web extraction**.
++
++The reader is read-only, and so is your use of it. Do not use `--show` to click or type in the page, never send a message, and never copy, print or upload `~/.ww-web-extractor/state.json`: it is a login credential. The run folder holds customer chats; leave it in `crm-runs/` and do not copy it elsewhere.
++
 +### Read the web extraction
 +
-+Each listed `chat-N.json` holds one conversation, read by the listener before this run:
++Each listed `chat-N.json` holds one conversation, read before this run by the listener or by you as described above:
 +
-+- `conversation.title` is the customer's 旺旺 name. For a named conversation, check that it equals the name in the task exactly before reading. If it does not, or if two listed files have the same title, report `conversation_not_found` instead of choosing one. For “最新”, the listener picked the conversation with the most recent activity; use it.
++- `conversation.title` is the customer's 旺旺 name. For a named conversation, check that it equals the name in the task exactly before reading. If it does not, or if two listed files have the same title, report `conversation_not_found` instead of choosing one. For “最新”, the conversation with the most recent activity was picked; use it.
 +- `messages` are in time order. `side` is `customer`, `seller` (this shop's own sub-accounts, whose nick is `店铺名:子账号`) or `system` (such as `由 德文 转交给 德华`). Keep customer messages distinct from seller replies and automated messages, as above. `card` messages are product or inquiry cards and automated greetings (such as 智能客户专员); treat seller-side cards as automated replies.
 +- `text` is the exact message text. A phone number typed as text needs no visual check, but still assemble numbers the customer split across consecutive messages, as described under qualification.
 +- `type: image`: view every `image_files[].path` with your image-viewing tool, and verify any phone digit, model or quantity read from an image. An entry with `error` was not downloaded: treat that image as unreadable.
@@ -298,7 +329,7 @@
  Read customer images, lists, and spreadsheet attachments (such as `.xlsx`, `.xls`, or `.csv`) from the chat. For a spreadsheet, open or download it through the authorized chat UI and inspect the relevant sheets and nonempty rows. Summarize the contents in text for CRM 备注. Preserve the details needed for a quote, especially product names, models, specifications, quantities, and any stated delivery or pricing requirements. Mark illegible or uncertain details as unknown; do not guess. Do not upload chat attachments to CRM.
  
  ## Qualify and map fields
-@@ -116,6 +132,6 @@
+@@ -116,6 +163,6 @@
  
  ## Repeated checks
  

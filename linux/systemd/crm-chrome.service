@@ -1,0 +1,14 @@
+[Unit]
+Description=CRM 浏览器（Codex 通过 Playwright MCP 操作，调试端口只开在 127.0.0.1）
+@PARTOF@
+After=graphical-session.target
+
+[Service]
+@EXTRA@
+ExecStart=@DEST@/crm_chrome.sh
+# 有人把窗口关掉也会自动重新打开。
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=@TARGET@

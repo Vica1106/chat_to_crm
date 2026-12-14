@@ -1,0 +1,4 @@
+# 监听器的 Python 依赖（install.sh 装进 ~/chat-to-crm/.venv）
+dingtalk-stream>=0.24,<1
+requests>=2.31,<3
+-r ../文件/wangwang_web/requirements.txt

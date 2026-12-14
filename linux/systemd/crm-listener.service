@@ -1,0 +1,20 @@
+[Unit]
+Description=钉钉 CRM 监听器
+After=crm-chrome.service
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+WorkingDirectory=@DEST@
+EnvironmentFile=@CONF@/listener.env
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=@PATH@
+ExecStart=@DEST@/.venv/bin/python @DEST@/listener.py
+# 只在出错退出时重启。停服务（systemctl --user stop）会中断正在处理的单，先看日志确认空闲。
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

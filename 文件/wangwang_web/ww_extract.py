@@ -21,6 +21,7 @@ import contextlib
 import datetime as dt
 import json
 import mimetypes
+import os
 import pathlib
 import subprocess
 import sys
@@ -40,7 +41,15 @@ VERIFY_MARKS = ("_____tmd_____", "/punish")
 HOME_DIR = pathlib.Path.home() / ".ww-web-extractor"
 DEFAULT_PROFILE = HOME_DIR / "chrome-profile"   # 登录用的 Chrome 配置目录
 DEFAULT_STATE = HOME_DIR / "state.json"         # 导出的登录状态（含会话 cookie），等同于登录凭据
-CHROME_BIN = pathlib.Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+# 按顺序找本机的 Google Chrome。WW_CHROME 可以指定别的路径。都找不到时用 Playwright 自带的 Chromium
+# （python -m playwright install chromium）。不用 Ubuntu 的 snap 版 chromium：它读不到 snap 外面的配置目录。
+CHROME_CANDIDATES = (
+    "/opt/google/chrome/chrome",                                   # Linux（含 ARM64）deb 版
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/google-chrome",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",  # Mac
+)
+QUIT_HINT = "按 Cmd+Q 退出 Chrome" if sys.platform == "darwin" else "关掉这个 Chrome 窗口（或按 Ctrl+Q）"
 LOGIN_DEBUG_PORT = 9333                         # 只在 login 期间、只在本机开放
 PAGE_JS = (pathlib.Path(__file__).with_name("extract_page.js")).read_text("utf-8")
 
@@ -88,6 +97,19 @@ def save_state(ctx, state: pathlib.Path) -> None:
     tmp.replace(state)
 
 
+def find_chrome() -> pathlib.Path | None:
+    """本机 Google Chrome 的路径；没有时返回 None（改用 Playwright 自带的 Chromium）。"""
+    for c in (os.environ.get("WW_CHROME"), *CHROME_CANDIDATES):
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return pathlib.Path(c)
+    return None
+
+
+def launch_options() -> dict:
+    chrome = find_chrome()
+    return {"executable_path": str(chrome)} if chrome else {}
+
+
 @contextlib.contextmanager
 def browser(state: pathlib.Path, headless: bool):
     """用导出的登录状态开一个浏览器。正常结束时把刷新过的 cookie 写回去。"""
@@ -95,7 +117,7 @@ def browser(state: pathlib.Path, headless: bool):
         raise Fail("login_required", f"还没有登录状态文件 {state}，请先运行 login")
     with sync_playwright() as p:
         try:
-            b = p.chromium.launch(channel="chrome", headless=headless)  # 用本机装的 Google Chrome
+            b = p.chromium.launch(headless=headless, **launch_options())  # 优先用本机装的 Google Chrome
             ctx = b.new_context(storage_state=str(state), viewport={"width": 1280, "height": 900}, locale="zh-CN")
         except PWError as e:
             raise Fail("browser_error", str(e).splitlines()[0]) from e
@@ -442,11 +464,17 @@ def cmd_login(args) -> dict:
     """
     import websocket  # websocket-client
 
-    if not CHROME_BIN.exists():
-        raise Fail("browser_error", f"没找到 Chrome：{CHROME_BIN}")
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise Fail("browser_error", "没有图形桌面：请在服务器的显示器或远程桌面里打开终端，再运行 login")
+    chrome = find_chrome()
+    if chrome is None:
+        with sync_playwright() as p:
+            chrome = pathlib.Path(p.chromium.executable_path)
+        if not chrome.exists():
+            raise Fail("browser_error", "没找到 Chrome，也没有装 Playwright 自带的 Chromium（python -m playwright install chromium）")
     args.profile.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
-        [str(CHROME_BIN), f"--user-data-dir={args.profile}", f"--remote-debugging-port={LOGIN_DEBUG_PORT}",
+        [str(chrome), f"--user-data-dir={args.profile}", f"--remote-debugging-port={LOGIN_DEBUG_PORT}",
          "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
          "--new-window", IM_URL],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -454,7 +482,7 @@ def cmd_login(args) -> dict:
     log("已打开一个单独的 Chrome 窗口（和你平时用的 Chrome 分开）。")
     log("1. 在这个窗口里登录 1688，用接收询盘的那个子账号。")
     log("2. 如果出现滑块或其他验证，在窗口里正常完成。")
-    log("3. 确认能看到旺旺聊天页面后，在这个窗口里按 Cmd+Q 退出 Chrome。")
+    log(f"3. 确认能看到旺旺聊天页面后，{QUIT_HINT}。")
     ws, msg_id, snapshot, told = None, 0, None, False
     deadline = time.time() + args.timeout
     try:
@@ -469,7 +497,7 @@ def cmd_login(args) -> dict:
                 if any(c["name"] in LOGIN_COOKIES and c.get("value") for c in cookies):
                     snapshot = cookies
                     if not told:
-                        log("已检测到登录。完成验证、看到聊天页面后，按 Cmd+Q 退出这个 Chrome。")
+                        log(f"已检测到登录。完成验证、看到聊天页面后，{QUIT_HINT}。")
                         told = True
             except (OSError, ValueError, KeyError, websocket.WebSocketException):
                 ws = None  # Chrome 还在启动或正在退出

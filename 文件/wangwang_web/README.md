@@ -1,7 +1,7 @@
 # 1688 网页版旺旺会话提取（只读）
 
 从 1688 网页版旺旺（`air.1688.com` 上的聊天页）读取会话和消息，输出 JSON。
-钉钉 CRM 监听器（`listener.py`，`CHAT_SOURCE=web` 时）每单开始前用它读出要处理的会话，代替"用 Computer Use 操作 Mac 版阿里巴巴 app 读旺旺"。
+钉钉 CRM 监听器（`listener.py`）每单开始前用它读出要处理的会话。
 不经过监听器、直接在 Codex 里用技能时，Codex 按技能里的「Read 网页版旺旺 yourself」一节自己运行它。
 
 - 只读：不往输入框写字，不点发送。
@@ -10,24 +10,23 @@
 
 ## 安装
 
-需要本机装有 Google Chrome。和监听器共用一个 Python 环境（`DingTalk-CRM-Mac/.venv`）。
-更新包里的 `安装更新.sh` 会把这个目录复制到 `DingTalk-CRM-Mac/wangwang_web/`，并装好依赖。手动安装时，在 `DingTalk-CRM-Mac` 目录下运行：
+和监听器共用一个 Python 环境（服务器上是 `~/chat-to-crm/.venv`），由 `linux/install.sh` 复制到 `~/chat-to-crm/wangwang_web/` 并装好依赖。
 
-```bash
-.venv/bin/pip install -r wangwang_web/requirements.txt
-```
+浏览器按顺序找：环境变量 `WW_CHROME` 指定的路径 → Linux 的 Google Chrome（`/opt/google/chrome/chrome`）→ Mac 的 Google Chrome → 都没有时用 Playwright 自带的 Chromium（`python -m playwright install chromium`）。不用 Ubuntu 的 snap 版 chromium。
 
-下面的命令都在 `DingTalk-CRM-Mac/wangwang_web` 目录下运行，用的是监听器的那个环境 `../.venv/bin/python`。
+下面的命令都在 `~/chat-to-crm/wangwang_web` 目录下运行，用的是监听器的那个环境 `../.venv/bin/python`。
 
 ## 登录（偶尔做一次）
 
 ```bash
-../.venv/bin/python ww_extract.py login
+../.venv/bin/python ww_extract.py login      # 服务器上也可以直接运行 ~/chat-to-crm/登录旺旺.sh
 ```
+
+要有图形桌面：在服务器的显示器或远程桌面里打开终端运行。通过 SSH 运行会直接报错"没有图形桌面"。
 
 1. 会弹出一个单独的 Chrome 窗口（和平时用的 Chrome 分开），在里面登录 1688，用接收询盘的那个子账号。
 2. 如果出现滑块等验证，在窗口里正常完成。
-3. 看到旺旺聊天页面后，在这个窗口里按 Cmd+Q 退出。脚本会保存登录状态，并在后台打开一次聊天页确认可用。
+3. 看到旺旺聊天页面后，关掉这个 Chrome 窗口（Linux 上也可以按 Ctrl+Q，Mac 上按 Cmd+Q）。脚本会保存登录状态，并在后台打开一次聊天页确认可用。
 
 为什么这样设计：
 - 登录页的滑块会认出脚本控制的浏览器，一直验证失败，所以登录用一个普通的 Chrome 窗口，由人完成。

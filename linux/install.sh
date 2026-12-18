@@ -97,7 +97,7 @@ tools = ["browser_tabs", "browser_navigate", "browser_navigate_back", "browser_s
          "browser_click", "browser_hover", "browser_type", "browser_fill_form", "browser_select_option",
          "browser_press_key", "browser_wait_for", "browser_handle_dialog", "browser_evaluate",
          "browser_mouse_click_xy", "browser_mouse_wheel"]
-args = [cli, "--cdp-endpoint", f"http://127.0.0.1:{port}", "--caps", "vision", "--snapshot-boxes",
+args = [cli, "--cdp-endpoint", f"http://127.0.0.1:{port}", "--caps", "vision", "--snapshot-boxes", "--timeout-action", "15000",
         "--output-dir", outdir]
 q = lambda v: json.dumps(v, ensure_ascii=False)
 block = "\n".join([

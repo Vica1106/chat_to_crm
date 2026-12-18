@@ -64,8 +64,8 @@ cp "$SRC/listener.py" "$DEST/listener.py"
 mkdir -p "$DEST/wangwang_web"
 cp -R "$SRC/wangwang_web/." "$DEST/wangwang_web/"
 if [ -f "$DEST/销售轮转.txt" ]; then echo "保留已有的 销售轮转.txt。"; else cp "$SRC/销售轮转.txt" "$DEST/"; fi
-cp "$LINUX/crm_chrome.sh" "$LINUX/登录旺旺.sh" "$DEST/"
-chmod +x "$DEST/crm_chrome.sh" "$DEST/登录旺旺.sh"
+cp "$LINUX/crm_chrome.sh" "$LINUX/登录旺旺.sh" "$LINUX/自动登录旺旺.sh" "$DEST/"
+chmod +x "$DEST/crm_chrome.sh" "$DEST/登录旺旺.sh" "$DEST/自动登录旺旺.sh"
 mkdir -p "$SKILL_DIR"
 cp -R "$SRC/chat-to-bundor-crm/." "$SKILL_DIR/"
 mkdir -p -m 700 "$DEST/crm-runs"
@@ -162,6 +162,7 @@ if CHECK="$("$DEST/.venv/bin/python" "$DEST/wangwang_web/ww_extract.py" check 2>
   echo "网页版旺旺已登录：$(printf '%s' "$CHECK" | "$DEST/.venv/bin/python" -c 'import json,sys; print(json.load(sys.stdin).get("account") or "")')"
 else
   echo "网页版旺旺还没登录。在服务器桌面的终端里运行：$DEST/登录旺旺.sh"
+  echo "（登录时 Chrome 问是否保存密码，选「保存」：以后登录过期，监听器会自动重新登录。）"
 fi
 
 cat <<MSG
@@ -169,7 +170,7 @@ cat <<MSG
 安装完成。还没做的事见 部署说明.md 第 4–7 步，简要：
   1. 填好 $CONF_DIR/listener.env
   2. Codex 登录（夏总本人）：codex login
-  3. 在 CRM 浏览器里登录 admin.bundor.cn；在桌面终端运行 $DEST/登录旺旺.sh 登录旺旺
+  3. 在 CRM 浏览器里登录 admin.bundor.cn；在桌面终端运行 $DEST/登录旺旺.sh 登录旺旺（让 Chrome 保存密码）
   4. 先停掉 Mac 上的监听器，再启动：systemctl --user start crm-listener
      看日志：journalctl --user -u crm-listener -f
 MSG

@@ -2,7 +2,8 @@
 """1688 网页版旺旺会话提取（只读）。
 
 用法：
-  python ww_extract.py login                       # 打开 Chrome 窗口扫码登录，只需偶尔做一次
+  python ww_extract.py login                       # 打开 Chrome 窗口人工登录，只需偶尔做一次
+  python ww_extract.py login --auto                # 登录过期时自动点一次「登录」（Chrome 已记住账号密码）
   python ww_extract.py check                       # 检查登录状态，输出当前账号
   python ww_extract.py list [--unread] [--all]     # 列出会话
   python ww_extract.py get --name 买家会员名 [--since 2026-12-01] [--images DIR] [--files DIR] [--out FILE]
@@ -23,9 +24,11 @@ import json
 import mimetypes
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -453,34 +456,251 @@ def write_state(data: dict, state: pathlib.Path) -> None:
     tmp.replace(state)
 
 
-def cmd_login(args) -> dict:
-    """打开一个普通的 Chrome 窗口，由人登录（包括可能出现的滑块验证），然后保存登录状态。
+# 登录用的 Chrome 开在服务器桌面上。监听器（systemd 用户服务）和 SSH 里没有桌面的环境变量，
+# 从本账号图形桌面的环境里借：窗口才能显示，Chrome 也才能用桌面的钥匙环读出它记住的密码。
+DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+               "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION")
+# 自动登录（login --auto）只认这几个元素。登录页是 login.taobao.com 的顶层页面（不在 iframe 里），
+# 2026-12-18 看过：账号 #fm-login-id、密码 #fm-login-password、「登录」按钮 button.fm-submit。
+SUBMIT_SELECTORS = ("#login-form button.fm-submit.password-login", "#login-form button.fm-submit")
+# 点了「登录」之后出现这些，就是要人工验证（滑块、验证弹窗），不去碰它们。
+VERIFY_SELECTORS = ("#nocaptcha-password", "#nocaptcha", ".nc-container", "#baxia-dialog-content", ".baxia-dialog")
+IDENTITY_MARKS = ("/iv/", "passport.taobao.com", "identity")  # 登录后跳去短信、身份验证
+ERROR_SELECTOR = ".login-error-msg"  # 登录页的红字报错，例如「请输入账号名」「请输入登录密码」
+SESSION_COOKIES = {"unb", "cookie17"}  # 登录时才写、浏览器一关就清掉的 cookie：有它们才算真的登录了
+AUTO_PAGE_WAIT = 40   # 等登录页出现「登录」按钮，最多几秒
+AUTO_CLICK_WAIT = 45  # 点了「登录」后等登录成功，最多几秒
 
-    - 不用脚本控制的窗口登录：登录页的滑块会认出自动化浏览器，一直验证失败。
-    - 登录期间脚本不连接任何页面，只在浏览器层面每 2 秒读一次 cookie，
-      不会干扰登录和验证。
-    - 1688 的登录 cookie 多是会话 cookie，浏览器一退出就会被清掉，所以保存的是
-      退出前最后一次读到的、已登录状态的 cookie。
-    """
-    import websocket  # websocket-client
 
-    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        raise Fail("browser_error", "没有图形桌面：请在服务器的显示器或远程桌面里打开终端，再运行 login")
+class CdpError(Exception):
+    pass
+
+
+def desktop_session() -> bool:
+    """有没有可用的图形桌面。Linux 上没有 DISPLAY 时，先从 systemctl --user show-environment 里借。"""
+    if not sys.platform.startswith("linux"):
+        return True
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        try:
+            out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True,
+                                 text=True, timeout=10, check=False).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+        for line in out.splitlines():
+            key, _, value = line.partition("=")
+            if key in DESKTOP_ENV and value and not os.environ.get(key):
+                os.environ[key] = value
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def login_chrome_running(profile: pathlib.Path) -> bool:
+    """登录用的 Chrome 是不是已经开着（有人正在手动登录，或上次没关）。同一个配置目录只能开一个 Chrome。"""
+    with contextlib.suppress(OSError):
+        with urllib.request.urlopen(f"http://127.0.0.1:{LOGIN_DEBUG_PORT}/json/version", timeout=2):
+            return True
+    lock = profile / "SingletonLock"  # 指向「主机名-进程号」
+    if lock.is_symlink():
+        pid = os.readlink(lock).rpartition("-")[2]
+        if pid.isdigit():
+            try:
+                os.kill(int(pid), 0)
+                return True
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+    return False
+
+
+def start_login_chrome(profile: pathlib.Path) -> subprocess.Popen:
+    """打开登录专用的普通 Chrome 窗口（不是脚本控制的浏览器），调试端口只开在 127.0.0.1。"""
+    if not desktop_session():
+        raise Fail("browser_error", "没有图形桌面：服务器桌面要保持登录（自动登录），或在显示器 / 远程桌面里打开终端再运行")
+    if login_chrome_running(profile):
+        raise Fail("browser_error", "登录用的 Chrome 已经开着（可能有人正在登录）：先关掉那个窗口再运行")
     chrome = find_chrome()
     if chrome is None:
         with sync_playwright() as p:
             chrome = pathlib.Path(p.chromium.executable_path)
         if not chrome.exists():
             raise Fail("browser_error", "没找到 Chrome，也没有装 Playwright 自带的 Chromium（python -m playwright install chromium）")
-    args.profile.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        [str(chrome), f"--user-data-dir={args.profile}", f"--remote-debugging-port={LOGIN_DEBUG_PORT}",
+    profile.mkdir(parents=True, exist_ok=True)
+    return subprocess.Popen(
+        [str(chrome), f"--user-data-dir={profile}", f"--remote-debugging-port={LOGIN_DEBUG_PORT}",
          "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
          "--new-window", IM_URL],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+
+
+def stop_login_chrome(proc: subprocess.Popen, cdp: "Cdp | None" = None) -> None:
+    """正常关掉登录用的 Chrome（让它把配置存好）；关不掉再结束进程。"""
+    if cdp is not None:
+        with contextlib.suppress(Exception):
+            cdp.call("Browser.close")
+        cdp.close()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=15)
+    if proc.poll() is None:
+        proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=15)
+
+
+class Cdp:
+    """浏览器层面的一条 CDP 连接：只发命令、按编号取回复，其余消息（页面事件）一律忽略。
+    不在页面里执行脚本（不用 Runtime），只用 Target、Storage、DOM、Input 这几类命令。"""
+
+    def __init__(self, proc: subprocess.Popen, wait: float = 20):
+        import websocket  # websocket-client
+
+        deadline = time.time() + wait
+        while True:
+            if proc.poll() is not None:
+                raise Fail("browser_error", "登录用的 Chrome 没打开就退出了")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{LOGIN_DEBUG_PORT}/json/version", timeout=2) as r:
+                    url = json.load(r)["webSocketDebuggerUrl"]
+                self.ws = websocket.create_connection(url, timeout=10, suppress_origin=True)
+                break
+            except (OSError, ValueError, KeyError, websocket.WebSocketException):
+                if time.time() > deadline:
+                    raise Fail("browser_error", "连不上登录用的 Chrome")
+                time.sleep(1)
+        self.n = 0
+
+    def call(self, method: str, session: str | None = None, **params) -> dict:
+        self.n += 1
+        msg = {"id": self.n, "method": method, "params": params}
+        if session:
+            msg["sessionId"] = session
+        self.ws.send(json.dumps(msg))
+        while True:
+            m = json.loads(self.ws.recv())
+            if m.get("id") == self.n and m.get("sessionId") == session:
+                if "error" in m:
+                    raise CdpError(m["error"].get("message", "CDP error"))
+                return m.get("result") or {}
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.ws.close()
+
+
+def host_of(url: str) -> str:
+    return urllib.parse.urlsplit(url or "").hostname or ""
+
+
+def element_center(cdp: Cdp, session: str, selector: str) -> tuple[float, float] | None:
+    """元素在窗口里的中心坐标；找不到、没显示出来时返回 None。"""
+    try:
+        root = cdp.call("DOM.getDocument", session, depth=0)["root"]["nodeId"]
+        node = cdp.call("DOM.querySelector", session, nodeId=root, selector=selector).get("nodeId")
+        if not node:
+            return None
+        with contextlib.suppress(CdpError):
+            cdp.call("DOM.scrollIntoViewIfNeeded", session, nodeId=node)
+        quad = cdp.call("DOM.getBoxModel", session, nodeId=node)["model"]["content"]
+    except (CdpError, KeyError, TypeError):
+        return None
+    xs, ys = quad[0::2], quad[1::2]
+    if max(xs) - min(xs) < 2 or max(ys) - min(ys) < 2:
+        return None
+    return sum(xs) / 4, sum(ys) / 4
+
+
+def element_text(cdp: Cdp, session: str, selector: str) -> str:
+    """显示出来的元素的文字（最多 40 个字）；没有时返回空字符串。"""
+    if not element_center(cdp, session, selector):
+        return ""
+    try:
+        root = cdp.call("DOM.getDocument", session, depth=0)["root"]["nodeId"]
+        node = cdp.call("DOM.querySelector", session, nodeId=root, selector=selector).get("nodeId")
+        html = cdp.call("DOM.getOuterHTML", session, nodeId=node).get("outerHTML", "") if node else ""
+    except (CdpError, KeyError, TypeError):
+        return ""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()[:40]
+
+
+def click_at(cdp: Cdp, session: str, x: float, y: float) -> None:
+    """在窗口里点一下（和人点鼠标一样经过浏览器的输入通道）。"""
+    for kind, extra in (("mouseMoved", {}),
+                        ("mousePressed", {"button": "left", "buttons": 1, "clickCount": 1}),
+                        ("mouseReleased", {"button": "left", "buttons": 0, "clickCount": 1})):
+        cdp.call("Input.dispatchMouseEvent", session, type=kind, x=x, y=y, **extra)
+        time.sleep(0.08)
+
+
+def click_login_once(cdp: Cdp, proc: subprocess.Popen) -> list[dict]:
+    """等登录页出现，点一次「登录」，等登录成功，返回登录后的全部 cookie。
+    账号和密码由这个 Chrome 记住（第一次手动登录时让 Chrome 保存密码），这里不输入任何内容。
+    出现滑块、验证弹窗、短信或身份验证就停下，交给人处理。"""
+    session, session_target, button_seen, clicked_at, im_since = None, None, None, None, None
+    deadline = time.time() + AUTO_PAGE_WAIT
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise Fail("browser_error", "登录用的 Chrome 被关掉了")
+        pages = [t for t in cdp.call("Target.getTargets").get("targetInfos", []) if t.get("type") == "page"]
+        urls = [t.get("url", "") for t in pages]
+        hit = next((u for u in urls for m in VERIFY_MARKS if m in u), None)
+        if hit:
+            raise Fail("verification_required", f"出现安全验证（{hit.split('?')[0]}），不会自动处理，需要人工登录")
+        if clicked_at and any(m in u for u in urls for m in IDENTITY_MARKS):
+            raise Fail("verification_required", "登录时要求短信或身份验证，不会自动处理，需要人工登录")
+
+        cookies = cdp.call("Storage.getCookies").get("cookies", [])
+        on_im = any(host_of(u) == "air.1688.com" for u in urls)
+        if on_im and any(c["name"] in SESSION_COOKIES and c.get("value") for c in cookies):
+            im_since = im_since or time.time()
+            if time.time() - im_since >= 3:  # 停在聊天页几秒没被跳去登录页，再让它把其余 cookie 写完
+                return cdp.call("Storage.getCookies").get("cookies", [])
+        else:
+            im_since = None
+
+        login_page = next((t for t in pages if host_of(t.get("url", "")) in LOGIN_HOSTS), None)
+        if login_page and login_page["targetId"] != session_target:
+            session = cdp.call("Target.attachToTarget", targetId=login_page["targetId"], flatten=True)["sessionId"]
+            session_target = login_page["targetId"]
+        if login_page and not clicked_at:
+            button = next(filter(None, (element_center(cdp, session, s) for s in SUBMIT_SELECTORS)), None)
+            if button and button_seen is None:
+                button_seen = time.time()  # 按钮刚出来：等一下，让 Chrome 把记住的账号密码填好
+            elif button and time.time() - button_seen >= 2:
+                log("登录页已打开：点一次「登录」（账号密码由这个 Chrome 记住，不输入任何内容）。")
+                click_at(cdp, session, *button)
+                clicked_at = time.time()
+                deadline = clicked_at + AUTO_CLICK_WAIT
+        elif login_page and clicked_at:
+            if any(element_center(cdp, session, s) for s in VERIFY_SELECTORS):
+                raise Fail("verification_required", "点了「登录」后出现滑块或验证，不会自动处理，需要人工登录")
+            error = element_text(cdp, session, ERROR_SELECTOR) if time.time() - clicked_at >= 3 else ""
+            if error:  # 例如「请输入账号名」「请输入登录密码」：这个 Chrome 没记住账号密码
+                raise Fail("login_required", f"点了「登录」，登录页提示「{error}」：需要人工登录一次，并让 Chrome 保存密码")
+        time.sleep(1)
+    if clicked_at:
+        raise Fail("login_required", f"点了「登录」，{AUTO_CLICK_WAIT} 秒内没登录成功：可能这个 Chrome 没记住密码，"
+                                     "或者要人工验证。请手动登录一次，并让 Chrome 保存密码")
+    raise Fail("login_required", "登录页上没找到可点的「登录」按钮（页面没加载出来，或默认是扫码登录），需要人工登录")
+
+
+def login_automatically(proc: subprocess.Popen) -> list[dict]:
+    import websocket  # websocket-client
+
+    cdp = None
+    try:
+        cdp = Cdp(proc)
+        return click_login_once(cdp, proc)
+    except (OSError, ValueError, CdpError, websocket.WebSocketException) as e:
+        raise Fail("browser_error", f"和登录用的 Chrome 的连接出错（{type(e).__name__}）") from e
+    finally:
+        stop_login_chrome(proc, cdp)  # 成功、失败都关掉，下次手动登录才打得开
+
+
+def login_by_hand(args, proc: subprocess.Popen) -> list[dict]:
+    import websocket  # websocket-client
+
     log("已打开一个单独的 Chrome 窗口（和你平时用的 Chrome 分开）。")
-    log("1. 在这个窗口里登录 1688，用接收询盘的那个子账号。")
+    log("1. 在这个窗口里登录 1688，用接收询盘的那个子账号。Chrome 问要不要保存密码时选「保存」，以后监听器就能自动重新登录。")
     log("2. 如果出现滑块或其他验证，在窗口里正常完成。")
     log(f"3. 确认能看到旺旺聊天页面后，{QUIT_HINT}。")
     ws, msg_id, snapshot, told = None, 0, None, False
@@ -512,9 +732,26 @@ def cmd_login(args) -> dict:
                 proc.wait(timeout=15)
     if snapshot is None:
         raise Fail("login_required", "没有检测到登录，请重新运行 login")
+    return snapshot
+
+
+def cmd_login(args) -> dict:
+    """打开一个普通的 Chrome 窗口登录 1688，然后保存登录状态。
+
+    - 不用脚本控制的浏览器登录：登录页的滑块会认出自动化浏览器，一直验证失败。
+    - 手动（默认）：由人登录，包括可能出现的滑块验证。登录期间脚本不连接任何页面，
+      只在浏览器层面每 2 秒读一次 cookie，不会干扰登录和验证。
+    - 自动（--auto）：账号密码已由这个 Chrome 记住时，脚本只点一次「登录」按钮，不输入任何内容；
+      出现滑块、短信或身份验证就停下、关掉窗口，报 verification_required，交给人手动登录。
+    - 1688 的登录 cookie 多是会话 cookie，浏览器一退出就会被清掉，所以保存的是
+      退出前最后一次读到的、已登录状态的 cookie。
+    """
+    proc = start_login_chrome(args.profile)
+    snapshot = login_automatically(proc) if args.auto else login_by_hand(args, proc)
     write_state(cookies_to_state(snapshot), args.state)
     result = cmd_check(args)  # 用保存的登录状态在后台实际打开一次聊天页
     result["state"] = str(args.state)
+    result["auto"] = bool(args.auto)
     return result
 
 
@@ -582,8 +819,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="1688 网页版旺旺会话提取（只读）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("login", parents=[common], help="打开一个普通 Chrome 窗口，人工登录")
-    p.add_argument("--timeout", type=int, default=600, help="最多等待秒数（默认 600）")
+    p = sub.add_parser("login", parents=[common], help="打开一个普通 Chrome 窗口登录（默认人工登录）")
+    p.add_argument("--timeout", type=int, default=600, help="人工登录最多等待秒数（默认 600）")
+    p.add_argument("--auto", action="store_true",
+                   help="自动点一次「登录」：账号密码要已由这个 Chrome 记住；出现滑块或验证就停下，交给人处理")
 
     sub.add_parser("check", parents=[common], help="检查登录状态")
 

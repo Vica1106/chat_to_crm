@@ -103,8 +103,13 @@ RECEIPT_REASONS = {
                        "请技术人员查看监听器日志（journalctl --user -u crm-listener），再查 CRM。"),
     # 网页版旺旺读取在 Codex 之前失败时，这一单不运行，CRM 未改动。
     # {detail} 只会是读取脚本的原因码或错误类型名。
-    "web_login": ({"skipped"}, "网页版旺旺的登录已过期。",
+    "web_login": ({"skipped"}, "网页版旺旺的登录已过期（自动重新登录已关闭）。",
                   "在服务器桌面（显示器或远程桌面）的终端里运行 ~/chat-to-crm/登录旺旺.sh 重新登录，然后重发。"),
+    "web_relogin_failed": ({"skipped"}, "网页版旺旺的登录已过期，监听器自动重新登录没有成功。",
+                           "在服务器桌面的终端里运行 ~/chat-to-crm/登录旺旺.sh 手动登录（Chrome 问是否保存密码时选保存），然后重发。"),
+    "web_relogin_wait": ({"skipped"}, "网页版旺旺的登录已过期；{detail} 分钟前刚自动重新登录过，为免触发 1688 风控，这次没有再试。",
+                         "短时间内反复掉线，可能是这个子账号在别处登录把网页端顶掉了。请技术人员在服务器桌面运行 "
+                         "~/chat-to-crm/登录旺旺.sh 手动登录，然后重发。"),
     "web_verification": ({"skipped"}, "网页版旺旺弹出了安全验证（滑块等），监听器不会自动处理。",
                          "在服务器桌面的终端里运行 ~/chat-to-crm/登录旺旺.sh，在弹出的窗口里完成验证，然后重发。"),
     "web_no_target": ({"skipped"}, "网页版旺旺的会话列表里找不到消息里提到的会话，消息也没说要处理最新的会话。",
@@ -119,8 +124,8 @@ RECEIPT_REASONS = {
                    "请技术人员检查服务器的网络和 Chrome，然后重发。"),
 }
 LISTENER_ONLY_REASONS = {"crm_browser_down", "codex_timeout", "codex_failed", "no_result", "listener_error",
-                         "web_login", "web_verification", "web_no_target", "web_too_many", "web_identity",
-                         "web_page_changed", "web_failed"}
+                         "web_login", "web_relogin_failed", "web_relogin_wait", "web_verification",
+                         "web_no_target", "web_too_many", "web_identity", "web_page_changed", "web_failed"}
 
 # 网页版旺旺读取脚本（wangwang_web/README.md）。
 WEB_TOOL = ROOT / "wangwang_web" / "ww_extract.py"
@@ -135,6 +140,25 @@ WEB_REASON = {
     "identity_unconfirmed": "web_identity",
     "page_structure_changed": "web_page_changed",
 }
+
+
+
+def int_env(name, default):
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+# 网页版旺旺登录过期时自动重新登录（ww_extract.py login --auto）：在服务器桌面上打开登录用的 Chrome，
+# 点一次「登录」（账号密码由这个 Chrome 记住），不输入任何内容；出现滑块、短信验证就停下，交给人。
+# WW_AUTO_LOGIN=0 关掉。两次自动登录至少隔 WW_AUTO_LOGIN_GAP_MINUTES 分钟（默认 30），免得触发 1688 风控。
+WW_AUTO_LOGIN = os.environ.get("WW_AUTO_LOGIN", "1") != "0"
+WW_AUTO_LOGIN_GAP = int_env("WW_AUTO_LOGIN_GAP_MINUTES", 30) * 60
+# 每隔多少分钟在后台检查一次旺旺登录（只打开会话列表，不点开任何会话），过期就自动重新登录。0 = 不检查。
+WW_CHECK_INTERVAL = int_env("WW_CHECK_MINUTES", 60) * 60
+AUTO_LOGIN_RECORD = ROOT / "crm-runs" / "auto-login.json"  # 上次自动登录的时间和结果，不含账号或 cookie
+AUTO_LOGIN_LOCK = threading.Lock()
 
 # 销售员轮转名单：人员变动时只改这个文件，每单开始时重新读取，不用重启监听器。
 ROTATION_FILE = ROOT / "销售轮转.txt"
@@ -268,10 +292,58 @@ def run_web_tool(args, out=None, timeout=300):
         return {"ok": False, "reason": type(error).__name__}
 
 
+def auto_login(trigger):
+    """网页版旺旺登录过期时自动重新登录一次。返回 (None, "") 表示已重新登录，否则返回 (回执原因码, detail)。
+    trigger（job / startup / check）只写进日志。同一时间只跑一个，两次之间至少隔 WW_AUTO_LOGIN_GAP。"""
+    if not WW_AUTO_LOGIN:
+        return "web_login", ""
+    with AUTO_LOGIN_LOCK:
+        try:
+            last = json.loads(AUTO_LOGIN_RECORD.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            last = {}
+        since = time.time() - float(last.get("started") or 0)
+        if since < WW_AUTO_LOGIN_GAP:
+            minutes = max(1, round(since / 60))
+            print(f"网页版旺旺登录已过期，但 {minutes} 分钟前刚自动登录过，这次不再试。", flush=True)
+            return "web_relogin_wait", str(minutes)
+        record = {"started": time.time(), "trigger": trigger}
+        AUTO_LOGIN_RECORD.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        AUTO_LOGIN_RECORD.write_text(json.dumps(record), encoding="utf-8")
+        print("网页版旺旺登录已过期：在服务器桌面上自动重新登录（只点一次「登录」）……", flush=True)
+        result = run_web_tool(["login", "--auto"], timeout=240)
+        record.update(ok=bool(result.get("ok")), reason=result.get("reason"), seconds=round(time.time() - record["started"]))
+        AUTO_LOGIN_RECORD.write_text(json.dumps(record), encoding="utf-8")
+    if result.get("ok"):
+        print("网页版旺旺已自动重新登录。", flush=True)
+        return None, ""
+    reason = str(result.get("reason") or "unknown")
+    print(f"自动重新登录没成功（{reason}）：{result.get('detail') or ''}", flush=True)
+    return ("web_verification" if reason == "verification_required" else "web_relogin_failed"), reason
+
+
+def web_check(trigger):
+    """后台检查一次网页版旺旺登录（只打开会话列表），过期就自动重新登录。返回 (结果, detail)。
+    结果：ok / relogged_in / 回执原因码 / 读取脚本的原因码。"""
+    status = run_web_tool(["check"], timeout=120)
+    if status.get("ok"):
+        return "ok", ""
+    reason = str(status.get("reason") or "unknown")
+    if reason != "login_required":
+        return reason, ""
+    problem, detail = auto_login(trigger)
+    return (problem or "relogged_in"), detail
+
+
 def fetch_web_chats(message, job_dir):
     """用网页版旺旺只读取出要处理的会话，存进 job_dir。
     返回 (会话信息列表或 None, 原因码, detail)。只打开选中的会话，不会动别的会话。"""
     listing = run_web_tool(["list", "--all"], timeout=240)
+    if not listing.get("ok") and listing.get("reason") == "login_required":
+        problem, detail = auto_login("job")
+        if problem:
+            return None, problem, detail
+        listing = run_web_tool(["list", "--all"], timeout=240)
     if not listing.get("ok"):
         code = str(listing.get("reason") or "unknown")
         return None, WEB_REASON.get(code, "web_failed"), code
@@ -412,6 +484,20 @@ class CrmDispatcher:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="crm")
         self.tasks = set()
 
+    async def keep_checking(self):
+        """每隔 WW_CHECK_INTERVAL 在后台检查一次旺旺登录，过期就自动重新登录，不用等同事发单才发现。
+        放进处理单子的同一个串行 worker：有单在跑时排在后面，不和它抢浏览器。"""
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(WW_CHECK_INTERVAL)
+            try:
+                outcome, detail = await loop.run_in_executor(self.worker, web_check, "check")
+            except Exception as error:  # 检查出错不能让监听器停下
+                outcome, detail = "check_error", type(error).__name__
+            if outcome != "ok":
+                print(f"定时检查网页版旺旺：{outcome} {detail}".rstrip(), flush=True)
+                self.log_event("web-check", "web_check", outcome=outcome, detail=detail)
+
     def log_event(self, job_id, event, **fields):
         """持久事件日志：只记编号、状态和时间，不记客户信息。"""
         record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "job": job_id[:12], "event": event, **fields}
@@ -487,8 +573,11 @@ def matches_test_message(message):
     return normalized in (re.sub(r"\s+", "", TEST_MESSAGE), TEST_BODY)
 
 
-async def listen(client, mode):
+async def listen(client, mode, dispatcher=None):
     stream = asyncio.create_task(client.start())
+    if dispatcher is not None and mode == "crm" and WW_CHECK_INTERVAL:
+        dispatcher.checker = asyncio.create_task(dispatcher.keep_checking())
+        print(f"每 {WW_CHECK_INTERVAL // 60} 分钟在后台检查一次网页版旺旺登录。", flush=True)
     while client.websocket is None and not stream.done():
         await asyncio.sleep(0.25)
     if client.websocket is not None:
@@ -582,15 +671,8 @@ if __name__ == "__main__":
     print("CRM 浏览器：" + ("已连上。" if not browser_problem else
                          f"现在连不上（{browser_problem}），每单开始前还会再检查。"
                          f"请确认 crm-chrome 服务在运行：systemctl --user status crm-chrome"), flush=True)
-    if mode in {"crm", "crm-self-test"}:
-        if not WEB_TOOL.is_file():
-            raise SystemExit(f"网页版旺旺读取脚本不在：{WEB_TOOL}")
-        web_status = run_web_tool(["check"], timeout=120)
-        if web_status.get("ok"):
-            print("网页版旺旺已登录。", flush=True)
-        else:
-            print(f"网页版旺旺现在还不能用（{web_status.get('reason')}）：在服务器桌面的终端里运行 "
-                  f"{ROOT}/登录旺旺.sh。每单开始前还会再检查。", flush=True)
+    if mode in {"crm", "crm-self-test"} and not WEB_TOOL.is_file():
+        raise SystemExit(f"网页版旺旺读取脚本不在：{WEB_TOOL}")
     if mode == "crm":
         senders = set(os.environ.get("DINGTALK_CRM_SENDERS", "").split(","))
         if not all(re.fullmatch(r"(?:user|staff):[^,\s]+", sender) and not sender.endswith(":None") for sender in senders):
@@ -600,7 +682,15 @@ if __name__ == "__main__":
         handler = Handler("", CrmDispatcher(ROOT / "crm-runs", CRM_SELF_TEST_SCOPE))
     else:
         handler = Handler(os.environ.get("DINGTALK_ALLOWED_STAFF_ID", ""))
+    if mode in {"crm", "crm-self-test"}:
+        # 拿到监听器锁之后再查：两个监听器不会同时去自动登录。
+        outcome, detail = web_check("startup")
+        if outcome in ("ok", "relogged_in"):
+            print("网页版旺旺已登录。" if outcome == "ok" else "网页版旺旺已自动重新登录。", flush=True)
+        else:
+            print(f"网页版旺旺现在还不能用（{outcome} {detail}".rstrip() + f"）：在服务器桌面的终端里运行 "
+                  f"{ROOT}/登录旺旺.sh。每单开始前还会再检查。", flush=True)
     if isinstance(handler, Handler) and handler.pairing_code:
         print(f"Send this one-time pairing code to the bot in a direct chat: {handler.pairing_code}", flush=True)
     client.register_callback_handler(dingtalk_stream.ChatbotMessage.TOPIC, handler)
-    asyncio.run(listen(client, mode))
+    asyncio.run(listen(client, mode, handler.dispatcher))
